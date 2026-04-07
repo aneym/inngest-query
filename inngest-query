@@ -1,0 +1,412 @@
+#!/bin/bash
+# Query Inngest Cloud production via REST API
+# Usage: inngest-query <command> [options]
+#
+# Commands:
+#   events      List recent events (optionally filter by name)
+#   runs        List recent function runs (completed/failed)
+#   failures    Show failed runs with error details
+#   active      Show in-flight runs (sent but not yet finished)
+#   health      Overall health summary
+#   run <id>    Get details for a specific run by run_id
+#   status      Show config and last event
+#
+# Env: INNGEST_SIGNING_KEY (falls back to Railway payme-backend prod)
+
+set -euo pipefail
+
+# Auth: use env var or fetch from Railway
+if [[ -n "${INNGEST_SIGNING_KEY:-}" ]]; then
+  KEY="$INNGEST_SIGNING_KEY"
+else
+  KEY=$(railway variables -s payme-backend --json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('INNGEST_SIGNING_KEY',''))" 2>/dev/null || echo "")
+  if [[ -z "$KEY" ]]; then
+    echo "Error: INNGEST_SIGNING_KEY not set and couldn't fetch from Railway" >&2
+    exit 1
+  fi
+fi
+
+API="https://api.inngest.com/v1"
+AUTH="Authorization: Bearer $KEY"
+TMPDIR="${TMPDIR:-/tmp}"
+
+# Helper: fetch JSON to a temp file (avoids shell interpolation issues)
+fetch() {
+  local url="$1" out="$2"
+  curl -sf -H "$AUTH" "$url" > "$out" 2>/dev/null
+}
+
+CMD="${1:-help}"
+shift 2>/dev/null || true
+
+case "$CMD" in
+  events)
+    NAME=""
+    LIMIT=20
+    RAW=false
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --name|-n) NAME="$2"; shift 2;;
+        --limit|-l) LIMIT="$2"; shift 2;;
+        --raw) RAW=true; shift;;
+        *) NAME="$1"; shift;;
+      esac
+    done
+    URL="$API/events?limit=$LIMIT"
+    [[ -n "$NAME" ]] && URL="$URL&name=$NAME"
+    TMP="$TMPDIR/inngest-events-$$.json"
+    trap "rm -f $TMP" EXIT
+    fetch "$URL" "$TMP"
+    if $RAW; then
+      cat "$TMP" | python3 -m json.tool
+    else
+      python3 -c "
+import sys, json
+
+d = json.load(open('$TMP'))
+events = d.get('data', [])
+if not events:
+    print('No events found.')
+    sys.exit(0)
+
+for e in events:
+    ts = e.get('received_at', '')[:19].replace('T', ' ')
+    name = e.get('name', '?')
+    data = e.get('data', {})
+
+    if name.startswith('inngest/function.'):
+        fn = data.get('function_id', '?').replace('payme-backend-', '')
+        status = data.get('_inngest', {}).get('status', '?')
+        result = data.get('result', {})
+        run_id = data.get('run_id', '')
+        neg_id = result.get('negotiationId', data.get('event', {}).get('data', {}).get('negotiationId', ''))[:8]
+        method = result.get('method', '')
+        detail = f'{method} neg={neg_id}' if neg_id else json.dumps(result)[:60]
+        print(f'{ts}  {status:<12} {fn:<25} {detail}  run={run_id[:12]}')
+    else:
+        neg_id = data.get('negotiationId', '')[:8]
+        user_id = data.get('userId', '')[:8]
+        biller = data.get('billerName', '')
+        fee = data.get('feeAmount', '')
+        ptype = data.get('paymentMethodType', '')
+        detail = f'{biller} \${fee} ({ptype})' if biller else json.dumps(data)[:80]
+        print(f'{ts}  {name:<35} {detail}  user={user_id} neg={neg_id}')
+"
+    fi
+    ;;
+
+  runs)
+    LIMIT=50
+    [[ $# -gt 0 ]] && LIMIT="$1"
+    TMP_C="$TMPDIR/inngest-completed-$$.json"
+    TMP_F="$TMPDIR/inngest-failed-$$.json"
+    trap "rm -f $TMP_C $TMP_F" EXIT
+    fetch "$API/events?limit=$LIMIT&name=inngest/function.finished" "$TMP_C" &
+    fetch "$API/events?limit=$LIMIT&name=inngest/function.failed" "$TMP_F" &
+    wait
+    python3 -c "
+import sys, json
+
+completed = json.load(open('$TMP_C')).get('data', [])
+failed = json.load(open('$TMP_F')).get('data', [])
+
+if not completed and not failed:
+    print('No runs found.')
+    sys.exit(0)
+
+all_runs = []
+for e in completed:
+    data = e.get('data', {})
+    all_runs.append({
+        'ts': e.get('received_at', '')[:19].replace('T', ' '),
+        'fn': data.get('function_id', '?').replace('payme-backend-', ''),
+        'status': data.get('_inngest', {}).get('status', '?'),
+        'result': data.get('result', {}),
+        'event_data': data.get('event', {}).get('data', {}),
+        'run_id': data.get('run_id', ''),
+        'error': None,
+    })
+for e in failed:
+    data = e.get('data', {})
+    all_runs.append({
+        'ts': e.get('received_at', '')[:19].replace('T', ' '),
+        'fn': data.get('function_id', '?').replace('payme-backend-', ''),
+        'status': 'FAILED',
+        'result': data.get('result', {}),
+        'event_data': data.get('event', {}).get('data', {}),
+        'run_id': data.get('run_id', ''),
+        'error': data.get('error', {}),
+    })
+
+all_runs.sort(key=lambda r: r['ts'], reverse=True)
+
+for r in all_runs:
+    ed = r['event_data']
+    method = r['result'].get('method', r['result'].get('status', ''))
+    biller = ed.get('billerName', '')
+    fee = ed.get('feeAmount', '')
+    user_id = ed.get('userId', '')[:8]
+    neg_id = r['result'].get('negotiationId', ed.get('negotiationId', ''))[:8]
+    status_str = r['status']
+    if r['error']:
+        err = r['error'].get('message', '')[:40]
+        status_str = f'FAILED: {err}'
+    print(f\"{r['ts']}  {r['fn']:<25} {status_str:<12} {method:<20} {biller} \${fee}  user={user_id} neg={neg_id}\")
+"
+    ;;
+
+  failures|failed)
+    LIMIT="${1:-20}"
+    TMP="$TMPDIR/inngest-failures-$$.json"
+    trap "rm -f $TMP" EXIT
+    fetch "$API/events?limit=$LIMIT&name=inngest/function.failed" "$TMP"
+    python3 -c "
+import sys, json
+
+events = json.load(open('$TMP')).get('data', [])
+if not events:
+    print('No failed runs.')
+    sys.exit(0)
+
+print(f'Failed runs ({len(events)}):')
+print()
+for e in events:
+    ts = e.get('received_at', '')[:19].replace('T', ' ')
+    data = e.get('data', {})
+    fn = data.get('function_id', '?').replace('payme-backend-', '')
+    run_id = data.get('run_id', '')
+    error = data.get('error', {})
+    event_data = data.get('event', {}).get('data', {})
+    neg_id = event_data.get('negotiationId', '')[:8]
+    user_id = event_data.get('userId', '')[:8]
+    biller = event_data.get('billerName', '')
+    fee = event_data.get('feeAmount', '')
+    err_msg = error.get('message', str(error))[:120] if error else 'unknown'
+    print(f'{ts}  {fn}  {biller} \${fee}')
+    print(f'  run={run_id}  user={user_id}  neg={neg_id}')
+    print(f'  error: {err_msg}')
+    print()
+"
+    ;;
+
+  active|inflight)
+    # Show events that were sent but don't have a corresponding function.finished
+    TMP_R="$TMPDIR/inngest-req-$$.json"
+    TMP_C="$TMPDIR/inngest-fin-$$.json"
+    trap "rm -f $TMP_R $TMP_C" EXIT
+    fetch "$API/events?limit=50&name=billshark/charge.requested" "$TMP_R" &
+    fetch "$API/events?limit=50&name=inngest/function.finished" "$TMP_C" &
+    wait
+    python3 -c "
+import sys, json
+
+requested = json.load(open('$TMP_R')).get('data', [])
+finished = json.load(open('$TMP_C')).get('data', [])
+
+# Build set of negotiation IDs that have finished
+finished_negs = set()
+for e in finished:
+    data = e.get('data', {})
+    event_data = data.get('event', {}).get('data', {})
+    neg_id = data.get('result', {}).get('negotiationId', event_data.get('negotiationId', ''))
+    if neg_id:
+        finished_negs.add(neg_id)
+
+# Find requested events without a matching finished event
+active = []
+for e in requested:
+    data = e.get('data', {})
+    neg_id = data.get('negotiationId', '')
+    if neg_id and neg_id not in finished_negs:
+        active.append(e)
+
+if not active:
+    print('No in-flight runs (all recent charges have completed).')
+    sys.exit(0)
+
+print(f'In-flight runs ({len(active)}):')
+print()
+for e in active:
+    ts = e.get('received_at', '')[:19].replace('T', ' ')
+    data = e.get('data', {})
+    neg_id = data.get('negotiationId', '')[:8]
+    user_id = data.get('userId', '')[:8]
+    biller = data.get('billerName', '')
+    fee = data.get('feeAmount', '')
+    ptype = data.get('paymentMethodType', '')
+    policy = data.get('paymentPolicyId', '')
+    print(f'{ts}  {biller} \${fee} ({ptype})  user={user_id} neg={neg_id}')
+    if policy:
+        print(f'  policy: {policy}')
+"
+    ;;
+
+  health)
+    TMP_E="$TMPDIR/inngest-health-events-$$.json"
+    TMP_F="$TMPDIR/inngest-health-failed-$$.json"
+    TMP_C="$TMPDIR/inngest-health-completed-$$.json"
+    TMP_X="$TMPDIR/inngest-health-cancel-$$.json"
+    trap "rm -f $TMP_E $TMP_F $TMP_C $TMP_X" EXIT
+
+    # Parallel fetch all data
+    fetch "$API/events?limit=50" "$TMP_E" &
+    fetch "$API/events?limit=50&name=inngest/function.failed" "$TMP_F" &
+    fetch "$API/events?limit=50&name=inngest/function.finished" "$TMP_C" &
+    fetch "$API/cancellations" "$TMP_X" &
+    wait
+
+    python3 -c "
+import sys, json
+from collections import Counter
+
+events = json.load(open('$TMP_E')).get('data', [])
+failed = json.load(open('$TMP_F')).get('data', [])
+completed = json.load(open('$TMP_C')).get('data', [])
+cancellations = json.load(open('$TMP_X')).get('data', [])
+
+print('=== Inngest Production Health ===')
+print()
+
+# Event summary
+counts = Counter(e['name'] for e in events)
+print('Event types (last 50):')
+for name, count in counts.most_common():
+    print(f'  {name}: {count}')
+
+if events:
+    newest = events[0].get('received_at', '')[:19]
+    oldest = events[-1].get('received_at', '')[:19]
+    print(f'\nTime range: {oldest} -> {newest}')
+
+print()
+
+# Failures
+if not failed:
+    print('No failures')
+else:
+    print(f'{len(failed)} failures:')
+    for e in failed[:5]:
+        ts = e.get('received_at', '')[:19]
+        fn = e.get('data', {}).get('function_id', '?').replace('payme-backend-', '')
+        err = e.get('data', {}).get('error', {}).get('message', '?')[:80]
+        print(f'  {ts} {fn}: {err}')
+
+print()
+print(f'Cancellations: {len(cancellations)}')
+print()
+
+# Completed runs by function and outcome
+fn_counts = Counter()
+fn_statuses = Counter()
+for e in completed:
+    data = e.get('data', {})
+    fn = data.get('function_id', '?').replace('payme-backend-', '')
+    status = data.get('result', {}).get('status', data.get('_inngest', {}).get('status', '?'))
+    fn_counts[fn] += 1
+    fn_statuses[f'{fn}/{status}'] += 1
+
+print('Completed runs by function:')
+for fn, count in fn_counts.most_common():
+    print(f'  {fn}: {count}')
+print()
+print('By outcome:')
+for key, count in fn_statuses.most_common():
+    print(f'  {key}: {count}')
+"
+    ;;
+
+  run)
+    RUN_ID="${1:-}"
+    if [[ -z "$RUN_ID" ]]; then
+      echo "Usage: inngest-query run <run-id>" >&2
+      exit 1
+    fi
+    TMP_C="$TMPDIR/inngest-run-c-$$.json"
+    TMP_F="$TMPDIR/inngest-run-f-$$.json"
+    trap "rm -f $TMP_C $TMP_F" EXIT
+    fetch "$API/events?limit=50&name=inngest/function.finished" "$TMP_C" &
+    fetch "$API/events?limit=50&name=inngest/function.failed" "$TMP_F" &
+    wait
+    python3 -c "
+import sys, json
+
+run_id = '$RUN_ID'
+for path in ['$TMP_C', '$TMP_F']:
+    events = json.load(open(path)).get('data', [])
+    for e in events:
+        data = e.get('data', {})
+        rid = data.get('run_id', '')
+        if rid == run_id or rid.startswith(run_id):
+            print(json.dumps({
+                'run_id': rid,
+                'function_id': data.get('function_id'),
+                'status': data.get('_inngest', {}).get('status'),
+                'completed_at': e.get('received_at'),
+                'event': data.get('event', {}).get('data', {}),
+                'result': data.get('result', {}),
+                'error': data.get('error'),
+            }, indent=2))
+            sys.exit(0)
+print(f'Run {run_id} not found in recent events (last 50 completed/failed).')
+sys.exit(1)
+"
+    ;;
+
+  status)
+    echo "=== Inngest Environment ==="
+    echo "API: $API"
+    echo "Key: ${KEY:0:20}..."
+    echo ""
+    echo "Registered functions:"
+    echo "  - balance-gated-charge (trigger: billshark/charge.requested)"
+    echo "  - plaid-reauth-retry (trigger: plaid/item.login_repaired)"
+    echo ""
+    TMP="$TMPDIR/inngest-status-$$.json"
+    trap "rm -f $TMP" EXIT
+    fetch "$API/events?limit=1" "$TMP"
+    python3 -c "
+import json
+events = json.load(open('$TMP')).get('data', [])
+if events:
+    print(f\"Last event: {events[0]['name']} at {events[0]['received_at'][:19]}\")
+else:
+    print('No recent events')
+"
+    ;;
+
+  help|--help|-h)
+    echo "inngest-query - Query Inngest Cloud production"
+    echo ""
+    echo "Commands:"
+    echo "  events [--name <name>] [--limit N] [--raw]  List recent events"
+    echo "  runs [limit]                                 List completed + failed runs"
+    echo "  failures [limit]                             Show failed runs with errors"
+    echo "  active                                       Show in-flight (not yet finished) runs"
+    echo "  health                                       Full health summary"
+    echo "  run <run-id>                                 Get specific run details (JSON)"
+    echo "  status                                       Show config and last event"
+    echo ""
+    echo "Examples:"
+    echo "  inngest-query health"
+    echo "  inngest-query events --name billshark/charge.requested"
+    echo "  inngest-query events --raw                   # full JSON output"
+    echo "  inngest-query active                         # what's still running?"
+    echo "  inngest-query failures"
+    echo "  inngest-query run 01KNM6RKJA..."
+    echo ""
+    echo "Event names:"
+    echo "  billshark/charge.requested    charge initiated"
+    echo "  billshark/charge.cancelled    charge cancelled"
+    echo "  plaid/item.login_repaired     Plaid re-auth completed"
+    echo "  inngest/function.finished     run completed (system)"
+    echo "  inngest/function.failed       run failed (system)"
+    echo ""
+    echo "Env: INNGEST_SIGNING_KEY (or auto-fetched from Railway payme-backend)"
+    ;;
+
+  *)
+    echo "Unknown command: $CMD" >&2
+    echo "Run 'inngest-query help' for usage." >&2
+    exit 1
+    ;;
+esac
